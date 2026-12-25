@@ -334,3 +334,77 @@ def test_sanitize_secret_params() -> None:
     assert "SECRET123" not in clean
     assert "KEY456" not in clean
     assert "TOK789" not in clean
+
+
+def test_streaming_date_helpers_and_retry_reset(tmp_path: Path, monkeypatch) -> None:
+    from datetime import date
+    from api_kipris import KiprisClient
+    from api_uspto import UsptoClient
+    from config import Config
+    from main import record_failure
+
+    # 1. KR weekend skip (2024-01-05 Fri .. 2024-01-08 Mon -> skips Sat 6, Sun 7)
+    days = list(KiprisClient.iter_open_dates(date(2024, 1, 5), date(2024, 1, 8), skip_weekends=True))
+    assert days == [date(2024, 1, 5), date(2024, 1, 8)]
+
+    # 2. US weekly chunks (10 days with chunk_days=7 -> 7 days + 3 days)
+    chunks = list(UsptoClient.iter_date_chunks(date(2024, 1, 1), date(2024, 1, 10), chunk_days=7))
+    assert chunks == [(date(2024, 1, 1), date(2024, 1, 7)), (date(2024, 1, 8), date(2024, 1, 10))]
+
+    # 3. KIPRIS retry + session reset on ConnectionResetError(104)
+    cfg = Config(
+        kipris_api_key="dummy",
+        uspto_api_key="dummy",
+        mongodb_uri="mongodb://localhost:27017",
+        mongodb_database="PatentDB",
+        data_dir=tmp_path / "data",
+        db_dir=tmp_path / "db",
+        api_max_retries=3,
+        kipris_rps=100.0,
+    )
+    client = KiprisClient(cfg)
+    monkeypatch.setattr("api_kipris.time.sleep", lambda _: None)
+
+    calls = {"n": 0, "resets": 0}
+    orig_reset = client._reset_session
+
+    def _counting_reset() -> None:
+        calls["resets"] += 1
+        orig_reset()
+
+    class _Resp:
+        content = b"<ok/>"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeSession:
+        def get(self, *a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return _Resp()
+
+        def close(self) -> None:
+            return None
+
+    client._new_session = _FakeSession  # type: ignore[method-assign]
+    client._reset_session = _counting_reset  # type: ignore[method-assign]
+    client.session = _FakeSession()  # type: ignore[assignment]
+
+    assert client._get("http://example.invalid") == b"<ok/>"
+    assert calls["n"] == 2
+    assert calls["resets"] == 1
+
+    # 4. Failed record logging masks secrets
+    record_failure(
+        tmp_path / "data",
+        "KR",
+        "discovery",
+        "2024-01-02",
+        RuntimeError("boom accessKey=MYSECRET"),
+    )
+    logged = json.loads((tmp_path / "data" / "failed.jsonl").read_text(encoding="utf-8").strip())
+    assert logged["country"] == "KR"
+    assert "MYSECRET" not in logged["error"]
+

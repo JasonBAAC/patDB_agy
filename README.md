@@ -40,9 +40,14 @@ python main.py --country KR --from 2024-01-02 --to 2024-01-02 --dry-run
 # 5) 저장된 원본 압축 파일(data/raw/)을 API 재호출 없이 DB에 재파싱/재적재
 python main.py --country KR --mode reparse --db sqlite duckdb mongodb
 
-# 6) 이미 적재된 건 건너뛰기(재개) + 단일 DB 파일 모드
-python main.py --country KR --from 2024-01-01 --to 2024-01-31 --db sqlite --partition single --skip-existing
+# 6) 이미 적재된 건 건너뛰기(재개) + 속도 조절 + 단일 DB 파일 모드
+python main.py --country KR --from 2024-01-01 --to 2024-01-31 --db sqlite --partition single --skip-existing --rps 5
 ```
+
+## 장기 수집 안정성 기능
+* **일/주 단위 스트리밍 수집**: KR은 일 단위(주말 자동 스킵, `--include-weekends`로 포함 가능), US는 7일 청크(`--chunk-days`)로 Discovery 즉시 수집·DB 적재합니다.
+* **자동 세션 리셋 & 백오프 재시도**: `ConnectionResetError(104)` / `ReadTimeout` 발생 시 HTTP 세션을 재생성하고 지수 백오프(기본 5회, timeout 60초)로 복구합니다.
+* **실패 격리**: 개별 날짜·특허가 끝내 실패해도 전체 작업을 중단하지 않고 `data/failed.jsonl`에 기록 후 다음 건으로 진행합니다.
 
 ## DB별 저장 구조
 

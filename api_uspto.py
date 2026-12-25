@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 import time
-from datetime import date
-from typing import Any
+from datetime import date, timedelta
+from typing import Any, Iterator
 
 import requests
 
@@ -19,23 +20,36 @@ APP_URL_TMPL = "https://api.uspto.gov/api/v1/patent/applications/{app_no}"
 
 
 class UsptoClient:
-    """Minimal HTTP client for USPTO ODP Patent File Wrapper API."""
+    """Resilient minimal HTTP client for USPTO ODP Patent File Wrapper API."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, rps_override: float | None = None) -> None:
         if not config.uspto_api_key:
             raise ValueError("USPTO_API_KEY is missing in .env")
         self.api_key = config.uspto_api_key
-        self.timeout = config.api_timeout
+        self.timeout = (10, config.api_timeout)
         self.max_retries = config.api_max_retries
-        self.min_interval = 1.0 / max(config.uspto_rps, 0.5)
+        rps = rps_override if rps_override is not None else config.uspto_rps
+        self.min_interval = 1.0 / max(rps, 0.2)
         self._last_call = 0.0
-        self.session = requests.Session()
-        self.session.headers.update(
+        self.session = self._new_session()
+
+    def _new_session(self) -> requests.Session:
+        sess = requests.Session()
+        sess.headers.update(
             {
                 "X-API-KEY": self.api_key,
                 "Accept": "application/json",
+                "User-Agent": "PatentDB/0.1",
             }
         )
+        return sess
+
+    def _reset_session(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session = self._new_session()
 
     def _throttle(self) -> None:
         elapsed = time.monotonic() - self._last_call
@@ -65,14 +79,28 @@ class UsptoClient:
                     self.max_retries,
                     sanitize_text(str(exc)),
                 )
+                self._reset_session()
                 if attempt < self.max_retries:
-                    time.sleep(min(2**attempt, 10))
+                    backoff = min(2**attempt, 30) + random.uniform(0.2, 1.0)
+                    time.sleep(backoff)
         raise RuntimeError(f"USPTO request failed: {sanitize_text(str(last_err))}")
 
     @staticmethod
     def clean_app_no(app_no: str) -> str:
         """Convert 'US 18/045,436' or 'US18045436' -> '18045436'."""
         return re.sub(r"[^0-9]", "", app_no)
+
+    @staticmethod
+    def iter_date_chunks(
+        date_from: date, date_to: date, chunk_days: int = 7
+    ) -> Iterator[tuple[date, date]]:
+        """Split a date range into inclusive chunks of at most chunk_days days."""
+        step = max(1, chunk_days)
+        cur = date_from
+        while cur <= date_to:
+            end = min(cur + timedelta(days=step - 1), date_to)
+            yield cur, end
+            cur = end + timedelta(days=1)
 
     def search_by_pub_date(
         self,

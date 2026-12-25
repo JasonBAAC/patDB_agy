@@ -1,12 +1,13 @@
-"""Minimal CLI entry point for PatentDB collection, reparsing, and multi-DB loading."""
+"""Minimal CLI entry point for PatentDB streaming collection, reparsing, and multi-DB loading."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,21 @@ logger = logging.getLogger("patentdb")
 
 def _parse_date(val: str) -> date:
     return date.fromisoformat(val.strip())
+
+
+def record_failure(data_dir: Path, country: str, stage: str, target: str, err: Exception) -> None:
+    """Append failed date/patent entries to data/failed.jsonl so long runs can continue safely."""
+    fail_file = data_dir / "failed.jsonl"
+    fail_file.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "country": country,
+        "stage": stage,
+        "target": target,
+        "error": sanitize_text(str(err)),
+    }
+    with fail_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def _read_input_file(path: Path) -> list[str]:
@@ -127,6 +143,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum patents to process per country (useful for testing/batching).",
     )
     p.add_argument(
+        "--rps",
+        type=float,
+        default=None,
+        help="Override API rate limit (requests per second) for this run.",
+    )
+    p.add_argument(
+        "--chunk-days",
+        type=int,
+        default=7,
+        help="Date chunk size in days for US streaming discovery (default: 7).",
+    )
+    p.add_argument(
+        "--include-weekends",
+        action="store_true",
+        help="Include Saturdays/Sundays in KR openDate discovery (skipped by default).",
+    )
+    p.add_argument(
         "--skip-existing",
         action="store_true",
         help="Skip application numbers already present in all selected target DBs.",
@@ -201,6 +234,234 @@ def run_reparse(args: argparse.Namespace, config: Config, loader: MultiDBLoader)
     return total
 
 
+def _collect_kr(
+    args: argparse.Namespace,
+    config: Config,
+    loader: MultiDBLoader | None,
+    explicit_apps: list[str],
+    date_from: date,
+    date_to: date,
+    min_free: float,
+) -> int:
+    client = KiprisClient(config, rps_override=args.rps)
+    loaded = 0
+    seen_apps: set[str] = set()
+    download_imgs = False if args.dry_run else resolve_image_mode(args.image, len(explicit_apps))
+
+    if explicit_apps:
+        items = [
+            {"applicationNumber": client.clean_app_no(a)}
+            for a in explicit_apps
+            if client.is_kr_patent(a)
+        ]
+        if args.limit:
+            items = items[: args.limit]
+        logger.info("[KR] Explicit targets: %d", len(items))
+        if args.dry_run:
+            print(f"KR dry-run count={len(items)} sample={[i['applicationNumber'] for i in items[:10]]}")
+            return 0
+        for idx, item in enumerate(items, start=1):
+            check_disk_space(config.db_dir, min_free)
+            raw_no = item["applicationNumber"]
+            try:
+                bundle = client.fetch_bundle(raw_no, discovery=item)
+                app_no = _process_and_load(
+                    config,
+                    loader,  # type: ignore[arg-type]
+                    bundle,
+                    save_raw=not args.no_raw,
+                    download_images=download_imgs,
+                )
+                loaded += 1
+                logger.info("[KR] (%d/%d) loaded %s", idx, len(items), app_no)
+            except Exception as exc:
+                logger.error("[KR] failed %s: %s", raw_no, sanitize_text(str(exc)))
+                record_failure(config.data_dir, "KR", "fetch", raw_no, exc)
+        return loaded
+
+    # Day-by-day streaming collection: discover 1 day -> immediately fetch & load
+    skip_weekends = not args.include_weekends
+    logger.info(
+        "[KR] Streaming KR Patents %s..%s (skip_weekends=%s)",
+        date_from,
+        date_to,
+        skip_weekends,
+    )
+    dry_total = 0
+    for day in client.iter_open_dates(date_from, date_to, skip_weekends=skip_weekends):
+        if args.limit and loaded >= args.limit:
+            break
+        check_disk_space(config.db_dir, min_free)
+        remaining = (args.limit - loaded) if args.limit else None
+        try:
+            day_items = client.search_single_open_date(day, limit=remaining)
+        except Exception as exc:
+            logger.error("[KR] discovery failed for %s: %s", day.isoformat(), sanitize_text(str(exc)))
+            record_failure(config.data_dir, "KR", "discovery", day.isoformat(), exc)
+            continue
+
+        if not day_items:
+            continue
+
+        if args.dry_run:
+            dry_total += len(day_items)
+            logger.info("[KR] %s: discovered %d (total=%d)", day.isoformat(), len(day_items), dry_total)
+            if args.limit and dry_total >= args.limit:
+                break
+            continue
+
+        logger.info("[KR] %s: discovered %d patent(s)", day.isoformat(), len(day_items))
+        day_loaded = 0
+        day_skipped = 0
+        for item in day_items:
+            if args.limit and loaded >= args.limit:
+                break
+            raw_no = item["applicationNumber"]
+            if raw_no in seen_apps:
+                continue
+            seen_apps.add(raw_no)
+            open_dt = item.get("openDate") or day.strftime("%Y%m%d")
+            year = open_dt[:4] if len(open_dt) >= 4 else "unknown"
+            norm_no = f"KR{raw_no}"
+            if args.skip_existing and loader and loader.exists_in_all("KR", year, norm_no):
+                day_skipped += 1
+                continue
+            check_disk_space(config.db_dir, min_free)
+            try:
+                bundle = client.fetch_bundle(raw_no, discovery=item)
+                app_no = _process_and_load(
+                    config,
+                    loader,  # type: ignore[arg-type]
+                    bundle,
+                    save_raw=not args.no_raw,
+                    download_images=download_imgs,
+                )
+                loaded += 1
+                day_loaded += 1
+                logger.info("[KR] %s loaded %s (total=%d)", day.isoformat(), app_no, loaded)
+            except Exception as exc:
+                logger.error("[KR] failed %s: %s", raw_no, sanitize_text(str(exc)))
+                record_failure(config.data_dir, "KR", "fetch", raw_no, exc)
+        if day_skipped:
+            logger.info("[KR] %s summary: loaded=%d skipped=%d", day.isoformat(), day_loaded, day_skipped)
+
+    if args.dry_run:
+        print(f"KR dry-run total={dry_total}")
+    return loaded
+
+
+def _collect_us(
+    args: argparse.Namespace,
+    config: Config,
+    loader: MultiDBLoader | None,
+    explicit_apps: list[str],
+    date_from: date,
+    date_to: date,
+    min_free: float,
+) -> int:
+    client = UsptoClient(config, rps_override=args.rps)
+    loaded = 0
+    seen_apps: set[str] = set()
+    download_imgs = False if args.dry_run else resolve_image_mode(args.image, len(explicit_apps))
+
+    if explicit_apps:
+        targets = explicit_apps[: args.limit] if args.limit else explicit_apps
+        logger.info("[US] Explicit targets: %d", len(targets))
+        if args.dry_run:
+            print(f"US dry-run count={len(targets)} sample={targets[:10]}")
+            return 0
+        for idx, raw_no in enumerate(targets, start=1):
+            check_disk_space(config.db_dir, min_free)
+            try:
+                rec = client.get_application(raw_no)
+                bundle = client.fetch_bundle(rec)
+                app_no = _process_and_load(
+                    config,
+                    loader,  # type: ignore[arg-type]
+                    bundle,
+                    save_raw=not args.no_raw,
+                    download_images=download_imgs,
+                    image_headers={"X-API-KEY": config.uspto_api_key},
+                )
+                loaded += 1
+                logger.info("[US] (%d/%d) loaded %s", idx, len(targets), app_no)
+            except Exception as exc:
+                logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
+                record_failure(config.data_dir, "US", "fetch", raw_no, exc)
+        return loaded
+
+    # Chunked streaming collection (default 7-day chunks)
+    logger.info(
+        "[US] Streaming Utility Patents %s..%s (chunk_days=%d)",
+        date_from,
+        date_to,
+        args.chunk_days,
+    )
+    dry_total = 0
+    for c_start, c_end in client.iter_date_chunks(date_from, date_to, chunk_days=args.chunk_days):
+        if args.limit and loaded >= args.limit:
+            break
+        check_disk_space(config.db_dir, min_free)
+        remaining = (args.limit - loaded) if args.limit else None
+        chunk_label = f"{c_start.isoformat()}..{c_end.isoformat()}"
+        try:
+            records = client.search_by_pub_date(c_start, c_end, limit=remaining)
+        except Exception as exc:
+            logger.error("[US] discovery failed for %s: %s", chunk_label, sanitize_text(str(exc)))
+            record_failure(config.data_dir, "US", "discovery", chunk_label, exc)
+            continue
+
+        if not records:
+            continue
+
+        if args.dry_run:
+            dry_total += len(records)
+            logger.info("[US] %s: discovered %d (total=%d)", chunk_label, len(records), dry_total)
+            if args.limit and dry_total >= args.limit:
+                break
+            continue
+
+        logger.info("[US] %s: discovered %d patent(s)", chunk_label, len(records))
+        chunk_loaded = 0
+        chunk_skipped = 0
+        for rec in records:
+            if args.limit and loaded >= args.limit:
+                break
+            raw_no = client.clean_app_no(str(rec.get("applicationNumberText") or ""))
+            if not raw_no or raw_no in seen_apps:
+                continue
+            seen_apps.add(raw_no)
+            pub_date = (rec.get("applicationMetaData") or {}).get("earliestPublicationDate") or ""
+            year = pub_date[:4] if len(pub_date) >= 4 else str(c_start.year)
+            norm_no = f"US{raw_no}"
+            if args.skip_existing and loader and loader.exists_in_all("US", year, norm_no):
+                chunk_skipped += 1
+                continue
+            check_disk_space(config.db_dir, min_free)
+            try:
+                bundle = client.fetch_bundle(rec)
+                app_no = _process_and_load(
+                    config,
+                    loader,  # type: ignore[arg-type]
+                    bundle,
+                    save_raw=not args.no_raw,
+                    download_images=download_imgs,
+                    image_headers={"X-API-KEY": config.uspto_api_key},
+                )
+                loaded += 1
+                chunk_loaded += 1
+                logger.info("[US] %s loaded %s (total=%d)", chunk_label, app_no, loaded)
+            except Exception as exc:
+                logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
+                record_failure(config.data_dir, "US", "fetch", raw_no, exc)
+        if chunk_skipped:
+            logger.info("[US] %s summary: loaded=%d skipped=%d", chunk_label, chunk_loaded, chunk_skipped)
+
+    if args.dry_run:
+        print(f"US dry-run total={dry_total}")
+    return loaded
+
+
 def run_collect(args: argparse.Namespace, config: Config, loader: MultiDBLoader | None) -> int:
     explicit_apps: list[str] = []
     if args.app_no:
@@ -215,113 +476,15 @@ def run_collect(args: argparse.Namespace, config: Config, loader: MultiDBLoader 
     total_loaded = 0
     for country in [c.upper() for c in args.country]:
         check_disk_space(config.db_dir, min_free)
-
-        if country == "US":
-            client = UsptoClient(config)
-            if explicit_apps:
-                targets = explicit_apps[: args.limit] if args.limit else explicit_apps
-                logger.info("[US] Explicit targets: %d", len(targets))
-                if args.dry_run:
-                    print("US dry-run targets:", targets[:10])
-                    continue
-                download_imgs = resolve_image_mode(args.image, len(targets))
-                for idx, raw_no in enumerate(targets, start=1):
-                    check_disk_space(config.db_dir, min_free)
-                    try:
-                        rec = client.get_application(raw_no)
-                        bundle = client.fetch_bundle(rec)
-                        app_no = _process_and_load(
-                            config,
-                            loader,  # type: ignore[arg-type]
-                            bundle,
-                            save_raw=not args.no_raw,
-                            download_images=download_imgs,
-                            image_headers={"X-API-KEY": config.uspto_api_key},
-                        )
-                        total_loaded += 1
-                        logger.info("[US] (%d/%d) loaded %s", idx, len(targets), app_no)
-                    except Exception as exc:
-                        logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
-            else:
-                logger.info("[US] Discovering Utility Patents %s..%s", date_from, date_to)
-                records = client.search_by_pub_date(date_from, date_to, limit=args.limit)
-                logger.info("[US] Discovered %d patent(s)", len(records))
-                if args.dry_run:
-                    sample = [r.get("applicationNumberText") for r in records[:10]]
-                    print(f"US dry-run count={len(records)} sample={sample}")
-                    continue
-                download_imgs = resolve_image_mode(args.image, len(records))
-                for idx, rec in enumerate(records, start=1):
-                    check_disk_space(config.db_dir, min_free)
-                    raw_no = str(rec.get("applicationNumberText") or "")
-                    pub_date = (rec.get("applicationMetaData") or {}).get("earliestPublicationDate") or ""
-                    year = pub_date[:4] if len(pub_date) >= 4 else "unknown"
-                    norm_no = f"US{client.clean_app_no(raw_no)}"
-                    if args.skip_existing and loader and loader.exists_in_all("US", year, norm_no):
-                        logger.info("[US] (%d/%d) skip existing %s", idx, len(records), norm_no)
-                        continue
-                    try:
-                        bundle = client.fetch_bundle(rec)
-                        app_no = _process_and_load(
-                            config,
-                            loader,  # type: ignore[arg-type]
-                            bundle,
-                            save_raw=not args.no_raw,
-                            download_images=download_imgs,
-                            image_headers={"X-API-KEY": config.uspto_api_key},
-                        )
-                        total_loaded += 1
-                        logger.info("[US] (%d/%d) loaded %s", idx, len(records), app_no)
-                    except Exception as exc:
-                        logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
-
-        elif country == "KR":
-            client = KiprisClient(config)
-            if explicit_apps:
-                items = [
-                    {"applicationNumber": client.clean_app_no(a)}
-                    for a in explicit_apps
-                    if client.is_kr_patent(a)
-                ]
-                if args.limit:
-                    items = items[: args.limit]
-            else:
-                logger.info("[KR] Discovering KR Patents %s..%s", date_from, date_to)
-                items = client.search_by_open_date(date_from, date_to, limit=args.limit)
-            logger.info("[KR] Discovered %d patent(s)", len(items))
-            if args.dry_run:
-                sample = [it["applicationNumber"] for it in items[:10]]
-                print(f"KR dry-run count={len(items)} sample={sample}")
-                continue
-            download_imgs = resolve_image_mode(args.image, len(items))
-            for idx, item in enumerate(items, start=1):
-                check_disk_space(config.db_dir, min_free)
-                raw_no = item["applicationNumber"]
-                open_dt = item.get("openDate") or ""
-                year = open_dt[:4] if len(open_dt) >= 4 else "unknown"
-                norm_no = f"KR{raw_no}"
-                if args.skip_existing and loader and loader.exists_in_all("KR", year, norm_no):
-                    logger.info("[KR] (%d/%d) skip existing %s", idx, len(items), norm_no)
-                    continue
-                try:
-                    bundle = client.fetch_bundle(raw_no, discovery=item)
-                    app_no = _process_and_load(
-                        config,
-                        loader,  # type: ignore[arg-type]
-                        bundle,
-                        save_raw=not args.no_raw,
-                        download_images=download_imgs,
-                    )
-                    total_loaded += 1
-                    logger.info("[KR] (%d/%d) loaded %s", idx, len(items), app_no)
-                except Exception as exc:
-                    logger.error("[KR] failed %s: %s", raw_no, sanitize_text(str(exc)))
+        if country == "KR":
+            total_loaded += _collect_kr(args, config, loader, explicit_apps, date_from, date_to, min_free)
+        elif country == "US":
+            total_loaded += _collect_us(args, config, loader, explicit_apps, date_from, date_to, min_free)
         else:
             logger.warning(
                 "Country %s adapter is not implemented yet (currently supported: KR, US).",
                 country,
             )
-
     return total_loaded
 
 
@@ -342,6 +505,9 @@ def main(argv: list[str] | None = None) -> int:
             count = run_collect(args, config, loader)
         logger.info("Done. Total loaded: %d", count)
         return 0
+    except KeyboardInterrupt:
+        logger.warning("Interrupted by user. Closing databases cleanly...")
+        return 130
     finally:
         if loader is not None:
             loader.close()

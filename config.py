@@ -18,9 +18,9 @@ class Config:
     mongodb_database: str
     data_dir: Path
     db_dir: Path
-    api_timeout: int = 30
-    api_max_retries: int = 3
-    kipris_rps: float = 30.0
+    api_timeout: int = 60
+    api_max_retries: int = 5
+    kipris_rps: float = 8.0
     uspto_rps: float = 5.0
     thumbnail_max_px: int = 1024
     min_free_gb: float = 3.0
@@ -40,9 +40,9 @@ def load_config(env_path: str | Path | None = None) -> Config:
         mongodb_database=os.getenv("MONGODB_DATABASE", "PatentDB").strip(),
         data_dir=Path(os.getenv("DATA_DIR", "data")),
         db_dir=Path(os.getenv("DB_DIR", "db")),
-        api_timeout=int(os.getenv("API_TIMEOUT", "30")),
-        api_max_retries=int(os.getenv("API_MAX_RETRIES", "3")),
-        kipris_rps=float(os.getenv("KIPRIS_RPS", "30")),
+        api_timeout=int(os.getenv("API_TIMEOUT", "60")),
+        api_max_retries=int(os.getenv("API_MAX_RETRIES", "5")),
+        kipris_rps=float(os.getenv("KIPRIS_RPS", "8")),
         uspto_rps=float(os.getenv("USPTO_RPS", "5")),
         thumbnail_max_px=int(os.getenv("THUMBNAIL_MAX_PX", "1024")),
         min_free_gb=float(os.getenv("MIN_FREE_GB", "3.0")),

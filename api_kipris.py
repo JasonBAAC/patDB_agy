@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 import time
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Iterator
 
 import requests
 from lxml import etree
@@ -26,17 +27,32 @@ ENDPOINTS = {
 
 
 class KiprisClient:
-    """Minimal HTTP client for KIPRIS Plus REST APIs."""
+    """Resilient minimal HTTP client for KIPRIS Plus REST APIs."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, rps_override: float | None = None) -> None:
         if not config.kipris_api_key:
             raise ValueError("KIPRIS_ACCESS_KEY is missing in .env")
         self.api_key = config.kipris_api_key
-        self.timeout = config.api_timeout
+        self.timeout = (10, config.api_timeout)
         self.max_retries = config.api_max_retries
-        self.min_interval = 1.0 / max(config.kipris_rps, 1.0)
+        rps = rps_override if rps_override is not None else config.kipris_rps
+        self.min_interval = 1.0 / max(rps, 0.2)
         self._last_call = 0.0
-        self.session = requests.Session()
+        self.session = self._new_session()
+
+    @staticmethod
+    def _new_session() -> requests.Session:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "PatentDB/0.1"})
+        return sess
+
+    def _reset_session(self) -> None:
+        """Close and recreate Session to drop stale/reset Keep-Alive sockets."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session = self._new_session()
 
     def _throttle(self) -> None:
         elapsed = time.monotonic() - self._last_call
@@ -60,15 +76,17 @@ class KiprisClient:
                     self.max_retries,
                     sanitize_text(str(exc)),
                 )
+                # Reset socket pool on connection reset / timeout before retry
+                self._reset_session()
                 if attempt < self.max_retries:
-                    time.sleep(min(2**attempt, 10))
+                    backoff = min(2**attempt, 30) + random.uniform(0.2, 1.0)
+                    time.sleep(backoff)
         raise RuntimeError(f"KIPRIS request failed: {sanitize_text(str(last_err))}")
 
     @staticmethod
     def clean_app_no(app_no: str) -> str:
         """Convert 'KR10-2006-0118886' or '10-2006-0118886' -> '1020060118886'."""
-        cleaned = re.sub(r"[^0-9]", "", app_no)
-        return cleaned
+        return re.sub(r"[^0-9]", "", app_no)
 
     @staticmethod
     def is_kr_patent(app_no: str) -> bool:
@@ -76,46 +94,75 @@ class KiprisClient:
         cleaned = KiprisClient.clean_app_no(app_no)
         return cleaned.startswith("10")
 
-    def search_by_open_date(
-        self, date_from: date, date_to: date, limit: int | None = None
-    ) -> list[dict[str, Any]]:
-        """Discover KR patent applications published between date_from and date_to (inclusive)."""
-        results: list[dict[str, Any]] = []
-        seen: set[str] = set()
+    @staticmethod
+    def iter_open_dates(
+        date_from: date, date_to: date, skip_weekends: bool = True
+    ) -> Iterator[date]:
+        """Yield dates between date_from and date_to inclusive, skipping weekends by default."""
         cur = date_from
         while cur <= date_to:
-            ymd = cur.strftime("%Y%m%d")
-            docs_start = 1
-            while True:
-                content = self._get(
-                    ENDPOINTS["open_date"],
-                    params={"openDate": ymd, "docsStart": docs_start, "accessKey": self.api_key},
-                )
-                root = etree.fromstring(content, parser=XML_PARSER)
-                total = int((root.findtext(".//TotalSearchCount") or "0").strip() or "0")
-                items = root.findall(".//PatentUtilityInfo")
-                if not items:
-                    break
-                for item in items:
-                    raw_app = (item.findtext("ApplicationNumber") or "").strip()
-                    clean = self.clean_app_no(raw_app)
-                    if not clean or not self.is_kr_patent(clean) or clean in seen:
-                        continue
-                    seen.add(clean)
-                    results.append(
-                        {
-                            "applicationNumber": clean,
-                            "openDate": (item.findtext("OpeningDate") or "").strip(),
-                            "drawingUrl": (item.findtext("DrawingPath") or "").strip() or None,
-                            "thumbnailUrl": (item.findtext("ThumbnailPath") or "").strip() or None,
-                        }
-                    )
-                    if limit and len(results) >= limit:
-                        return results
-                docs_start += len(items)
-                if docs_start > total:
-                    break
+            if not skip_weekends or cur.weekday() < 5:
+                yield cur
             cur += timedelta(days=1)
+
+    def search_single_open_date(
+        self, target_date: date, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Discover KR patent applications published on a single openDate."""
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        ymd = target_date.strftime("%Y%m%d")
+        docs_start = 1
+        while True:
+            content = self._get(
+                ENDPOINTS["open_date"],
+                params={"openDate": ymd, "docsStart": docs_start, "accessKey": self.api_key},
+            )
+            root = etree.fromstring(content, parser=XML_PARSER)
+            total = int((root.findtext(".//TotalSearchCount") or "0").strip() or "0")
+            items = root.findall(".//PatentUtilityInfo")
+            if not items:
+                break
+            for item in items:
+                raw_app = (item.findtext("ApplicationNumber") or "").strip()
+                clean = self.clean_app_no(raw_app)
+                if not clean or not self.is_kr_patent(clean) or clean in seen:
+                    continue
+                seen.add(clean)
+                results.append(
+                    {
+                        "applicationNumber": clean,
+                        "openDate": (item.findtext("OpeningDate") or "").strip() or ymd,
+                        "drawingUrl": (item.findtext("DrawingPath") or "").strip() or None,
+                        "thumbnailUrl": (item.findtext("ThumbnailPath") or "").strip() or None,
+                    }
+                )
+                if limit and len(results) >= limit:
+                    return results
+            docs_start += len(items)
+            if docs_start > total:
+                break
+        return results
+
+    def search_by_open_date(
+        self,
+        date_from: date,
+        date_to: date,
+        limit: int | None = None,
+        skip_weekends: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Discover KR patent applications across a date range."""
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for day in self.iter_open_dates(date_from, date_to, skip_weekends=skip_weekends):
+            remaining = (limit - len(results)) if limit else None
+            day_items = self.search_single_open_date(day, limit=remaining)
+            for it in day_items:
+                if it["applicationNumber"] not in seen:
+                    seen.add(it["applicationNumber"])
+                    results.append(it)
+            if limit and len(results) >= limit:
+                return results[:limit]
         return results
 
     def get_biblio_xml(self, app_no: str) -> bytes:
