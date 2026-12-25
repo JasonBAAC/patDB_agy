@@ -15,7 +15,7 @@ from config import Config, sanitize_text
 
 logger = logging.getLogger(__name__)
 
-XML_PARSER = etree.XMLParser(recover=True, remove_comments=True)
+XML_PARSER = etree.XMLParser(recover=True, remove_comments=True, remove_pis=True)
 
 ENDPOINTS = {
     "open_date": "http://plus.kipris.or.kr/openapi/rest/patUtiModInfoSearchSevice/openDateSearchInfo",

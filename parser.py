@@ -8,7 +8,7 @@ from typing import Any
 
 from lxml import etree
 
-XML_PARSER = etree.XMLParser(recover=True, remove_comments=True)
+XML_PARSER = etree.XMLParser(recover=True, remove_comments=True, remove_pis=True)
 
 # 30 standard fields in canonical order
 SQLITE_COLUMNS = [
@@ -474,7 +474,9 @@ def _split_us_description(
 
     section = "detailed"
     for child in desc:
-        tag = (child.tag or "").lower()
+        if not isinstance(child.tag, str):
+            continue
+        tag = child.tag.lower()
         if tag == "heading":
             htxt = _elem_text(child).upper()
             if "BACKGROUND" in htxt or "FIELD OF" in htxt or "RELATED ART" in htxt:

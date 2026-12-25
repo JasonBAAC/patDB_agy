@@ -149,7 +149,9 @@ SAMPLE_US_GRANT_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
   <abstract><p id="p-0001" num="0000">A battery cooling system is disclosed.</p></abstract>
   <description>
     <heading level="1">BACKGROUND OF THE INVENTION</heading>
+    <?in-line-formulae description="In-line Formulae" end="lead"?>
     <p id="p-0002" num="0001">Conventional batteries overheat.</p>
+    <?in-line-formulae description="In-line Formulae" end="tail"?>
     <heading level="1">SUMMARY OF THE INVENTION</heading>
     <p id="p-0003" num="0002">The present invention solves overheating.</p>
     <heading level="1">DETAILED DESCRIPTION</heading>
