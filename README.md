@@ -44,7 +44,9 @@ python main.py --country KR --mode reparse --db sqlite duckdb mongodb
 python main.py --country KR --from 2024-01-01 --to 2024-01-31 --db sqlite --partition single --skip-existing --rps 5
 ```
 
-## 장기 수집 안정성 기능
+## 장기 수집 안정성 · 원격 저장 · 로깅
+* **원격 네트워크 드라이브 우선 + 로컬 자동 폴백**: `.env`에 `REMOTE_ROOT_DIR` (또는 `REMOTE_DB_DIR`, `REMOTE_DATA_DIR`) 또는 CLI `--remote-dir`를 지정하면 원격 경로의 마운트·쓰기 가능 여부를 확인해 저장하고, 원격 접속이 불가능하면 자동으로 로컬 `db/`·`data/` 폴더에 저장합니다. (원격 SQLite3는 SMB/NFS 락 손상 방지를 위해 자동으로 `journal_mode=DELETE` 적용)
+* **DB 적재 전 과정 로깅**: 모든 실행 로그가 `logs/patentdb.log`(20MB 로테이션)에 기록되며, DB 오픈·테이블 생성·건별 INSERT/UPDATE/SKIP/ERROR·소요시간(ms)·실행 요약 통계가 `logs/db_load_events.jsonl`에 구조화된 JSONL로 저장됩니다.
 * **일/주 단위 스트리밍 수집**: KR은 일 단위(주말 자동 스킵, `--include-weekends`로 포함 가능), US는 7일 청크(`--chunk-days`)로 Discovery 즉시 수집·DB 적재합니다.
 * **자동 세션 리셋 & 백오프 재시도**: `ConnectionResetError(104)` / `ReadTimeout` 발생 시 HTTP 세션을 재생성하고 지수 백오프(기본 5회, timeout 60초)로 복구합니다.
 * **실패 격리**: 개별 날짜·특허가 끝내 실패해도 전체 작업을 중단하지 않고 `data/failed.jsonl`에 기록 후 다음 건으로 진행합니다.

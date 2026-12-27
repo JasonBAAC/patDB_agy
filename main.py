@@ -8,22 +8,25 @@ import json
 import logging
 import re
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from api_kipris import KiprisClient
 from api_uspto import UsptoClient
-from config import Config, check_disk_space, load_config, sanitize_text
+from config import (
+    Config,
+    DBEventLogger,
+    check_disk_space,
+    load_config,
+    sanitize_text,
+    setup_logging,
+)
 from db_loader import MultiDBLoader, iter_raw_bundles, save_raw_bundle
 from image_handler import fetch_images, resolve_image_mode
 from parser import extract_partition_month, extract_partition_year, parse_bundle
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
 logger = logging.getLogger("patentdb")
 
 
@@ -31,8 +34,15 @@ def _parse_date(val: str) -> date:
     return date.fromisoformat(val.strip())
 
 
-def record_failure(data_dir: Path, country: str, stage: str, target: str, err: Exception) -> None:
-    """Append failed date/patent entries to data/failed.jsonl so long runs can continue safely."""
+def record_failure(
+    data_dir: Path,
+    country: str,
+    stage: str,
+    target: str,
+    err: Exception,
+    event_logger: DBEventLogger | None = None,
+) -> None:
+    """Append failed date/patent entries to data/failed.jsonl and DB event log."""
     fail_file = data_dir / "failed.jsonl"
     fail_file.parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -44,6 +54,15 @@ def record_failure(data_dir: Path, country: str, stage: str, target: str, err: E
     }
     with fail_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    if event_logger:
+        event_logger.log(
+            "LOAD_ERROR",
+            level=logging.ERROR,
+            country=country,
+            stage=stage,
+            target=target,
+            error=str(err),
+        )
 
 
 def _read_input_file(path: Path) -> list[str]:
@@ -122,6 +141,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite3/DuckDB file partitioning strategy (default: country_month, e.g. patent_KR_202612.duckdb).",
     )
     p.add_argument(
+        "--remote-dir",
+        type=Path,
+        default=None,
+        help="Remote network drive root directory (uses <dir>/db and <dir>/data, with automatic local fallback).",
+    )
+    p.add_argument(
+        "--remote-db-dir",
+        type=Path,
+        default=None,
+        help="Remote network drive directory specifically for db/ (overrides REMOTE_DB_DIR).",
+    )
+    p.add_argument(
+        "--remote-data-dir",
+        type=Path,
+        default=None,
+        help="Remote network drive directory specifically for data/ (overrides REMOTE_DATA_DIR).",
+    )
+    p.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="Directory for patentdb.log and db_load_events.jsonl (default: logs).",
+    )
+    p.add_argument(
         "--image",
         choices=["no", "yes", "ask"],
         default="no",
@@ -190,6 +233,7 @@ def _process_and_load(
     bundle: dict[str, Any],
     save_raw: bool,
     download_images: bool,
+    event_logger: DBEventLogger | None = None,
     image_headers: dict[str, str] | None = None,
 ) -> str:
     canonical, extra_meta = parse_bundle(bundle)
@@ -202,9 +246,26 @@ def _process_and_load(
         canonical["image"] = fetch_images(
             config, country, year, app_no, extra_meta, headers=image_headers
         )
+        if event_logger:
+            event_logger.log(
+                "IMAGE_SAVED",
+                country=country,
+                applicationNumber=app_no,
+                drawings=len(canonical["image"]["drawingPath"] or []),
+                has_thumbnail=bool(canonical["image"]["thumbnailPath"]),
+            )
 
     if save_raw:
-        save_raw_bundle(config.data_dir, country, year, app_no, bundle, extra_meta)
+        save_raw_bundle(
+            config.data_dir,
+            country,
+            year,
+            app_no,
+            bundle,
+            extra_meta,
+            event_logger=event_logger,
+            is_remote=config.data_is_remote,
+        )
 
     loader.upsert(
         country,
@@ -215,21 +276,35 @@ def _process_and_load(
     return app_no
 
 
-def run_reparse(args: argparse.Namespace, config: Config, loader: MultiDBLoader) -> int:
+def run_reparse(
+    args: argparse.Namespace,
+    config: Config,
+    loader: MultiDBLoader,
+    event_logger: DBEventLogger,
+    counters: dict[str, int],
+) -> int:
     total = 0
     for country in [c.upper() for c in args.country]:
         count = 0
         for bundle in iter_raw_bundles(config.data_dir, country, year=args.year):
-            app_no = _process_and_load(
-                config,
-                loader,
-                bundle,
-                save_raw=False,
-                download_images=False,
-            )
-            count += 1
-            total += 1
-            logger.info("[reparse:%s] loaded %s (%d)", country, app_no, count)
+            try:
+                app_no = _process_and_load(
+                    config,
+                    loader,
+                    bundle,
+                    save_raw=False,
+                    download_images=False,
+                    event_logger=event_logger,
+                )
+                count += 1
+                total += 1
+                counters["loaded"] += 1
+                logger.info("[reparse:%s] loaded %s (%d)", country, app_no, count)
+            except Exception as exc:
+                counters["failed"] += 1
+                raw_no = str(bundle.get("raw_app_no") or "unknown")
+                logger.error("[reparse:%s] failed %s: %s", country, raw_no, sanitize_text(str(exc)))
+                record_failure(config.data_dir, country, "reparse", raw_no, exc, event_logger)
             if args.limit and count >= args.limit:
                 break
         logger.info("[reparse:%s] completed %d patent(s)", country, count)
@@ -240,6 +315,8 @@ def _collect_kr(
     args: argparse.Namespace,
     config: Config,
     loader: MultiDBLoader | None,
+    event_logger: DBEventLogger,
+    counters: dict[str, int],
     explicit_apps: list[str],
     date_from: date,
     date_to: date,
@@ -258,6 +335,7 @@ def _collect_kr(
         ]
         if args.limit:
             items = items[: args.limit]
+        counters["discovered"] += len(items)
         logger.info("[KR] Explicit targets: %d", len(items))
         if args.dry_run:
             print(f"KR dry-run count={len(items)} sample={[i['applicationNumber'] for i in items[:10]]}")
@@ -273,12 +351,15 @@ def _collect_kr(
                     bundle,
                     save_raw=not args.no_raw,
                     download_images=download_imgs,
+                    event_logger=event_logger,
                 )
                 loaded += 1
+                counters["loaded"] += 1
                 logger.info("[KR] (%d/%d) loaded %s", idx, len(items), app_no)
             except Exception as exc:
+                counters["failed"] += 1
                 logger.error("[KR] failed %s: %s", raw_no, sanitize_text(str(exc)))
-                record_failure(config.data_dir, "KR", "fetch", raw_no, exc)
+                record_failure(config.data_dir, "KR", "fetch", raw_no, exc, event_logger)
         return loaded
 
     # Day-by-day streaming collection: discover 1 day -> immediately fetch & load
@@ -298,12 +379,14 @@ def _collect_kr(
         try:
             day_items = client.search_single_open_date(day, limit=remaining)
         except Exception as exc:
+            counters["failed"] += 1
             logger.error("[KR] discovery failed for %s: %s", day.isoformat(), sanitize_text(str(exc)))
-            record_failure(config.data_dir, "KR", "discovery", day.isoformat(), exc)
+            record_failure(config.data_dir, "KR", "discovery", day.isoformat(), exc, event_logger)
             continue
 
         if not day_items:
             continue
+        counters["discovered"] += len(day_items)
 
         if args.dry_run:
             dry_total += len(day_items)
@@ -328,6 +411,13 @@ def _collect_kr(
             norm_no = f"KR{raw_no}"
             if args.skip_existing and loader and loader.exists_in_all("KR", period, norm_no):
                 day_skipped += 1
+                counters["skipped"] += 1
+                event_logger.log(
+                    "SKIP_EXISTING",
+                    country="KR",
+                    period=period,
+                    applicationNumber=norm_no,
+                )
                 continue
             check_disk_space(config.db_dir, min_free)
             try:
@@ -338,13 +428,16 @@ def _collect_kr(
                     bundle,
                     save_raw=not args.no_raw,
                     download_images=download_imgs,
+                    event_logger=event_logger,
                 )
                 loaded += 1
                 day_loaded += 1
+                counters["loaded"] += 1
                 logger.info("[KR] %s loaded %s (total=%d)", day.isoformat(), app_no, loaded)
             except Exception as exc:
+                counters["failed"] += 1
                 logger.error("[KR] failed %s: %s", raw_no, sanitize_text(str(exc)))
-                record_failure(config.data_dir, "KR", "fetch", raw_no, exc)
+                record_failure(config.data_dir, "KR", "fetch", raw_no, exc, event_logger)
         if day_skipped:
             logger.info("[KR] %s summary: loaded=%d skipped=%d", day.isoformat(), day_loaded, day_skipped)
 
@@ -357,6 +450,8 @@ def _collect_us(
     args: argparse.Namespace,
     config: Config,
     loader: MultiDBLoader | None,
+    event_logger: DBEventLogger,
+    counters: dict[str, int],
     explicit_apps: list[str],
     date_from: date,
     date_to: date,
@@ -369,6 +464,7 @@ def _collect_us(
 
     if explicit_apps:
         targets = explicit_apps[: args.limit] if args.limit else explicit_apps
+        counters["discovered"] += len(targets)
         logger.info("[US] Explicit targets: %d", len(targets))
         if args.dry_run:
             print(f"US dry-run count={len(targets)} sample={targets[:10]}")
@@ -384,13 +480,16 @@ def _collect_us(
                     bundle,
                     save_raw=not args.no_raw,
                     download_images=download_imgs,
+                    event_logger=event_logger,
                     image_headers={"X-API-KEY": config.uspto_api_key},
                 )
                 loaded += 1
+                counters["loaded"] += 1
                 logger.info("[US] (%d/%d) loaded %s", idx, len(targets), app_no)
             except Exception as exc:
+                counters["failed"] += 1
                 logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
-                record_failure(config.data_dir, "US", "fetch", raw_no, exc)
+                record_failure(config.data_dir, "US", "fetch", raw_no, exc, event_logger)
         return loaded
 
     # Chunked streaming collection (default 7-day chunks)
@@ -410,12 +509,14 @@ def _collect_us(
         try:
             records = client.search_by_pub_date(c_start, c_end, limit=remaining)
         except Exception as exc:
+            counters["failed"] += 1
             logger.error("[US] discovery failed for %s: %s", chunk_label, sanitize_text(str(exc)))
-            record_failure(config.data_dir, "US", "discovery", chunk_label, exc)
+            record_failure(config.data_dir, "US", "discovery", chunk_label, exc, event_logger)
             continue
 
         if not records:
             continue
+        counters["discovered"] += len(records)
 
         if args.dry_run:
             dry_total += len(records)
@@ -440,6 +541,13 @@ def _collect_us(
             norm_no = f"US{raw_no}"
             if args.skip_existing and loader and loader.exists_in_all("US", period, norm_no):
                 chunk_skipped += 1
+                counters["skipped"] += 1
+                event_logger.log(
+                    "SKIP_EXISTING",
+                    country="US",
+                    period=period,
+                    applicationNumber=norm_no,
+                )
                 continue
             check_disk_space(config.db_dir, min_free)
             try:
@@ -450,14 +558,17 @@ def _collect_us(
                     bundle,
                     save_raw=not args.no_raw,
                     download_images=download_imgs,
+                    event_logger=event_logger,
                     image_headers={"X-API-KEY": config.uspto_api_key},
                 )
                 loaded += 1
                 chunk_loaded += 1
+                counters["loaded"] += 1
                 logger.info("[US] %s loaded %s (total=%d)", chunk_label, app_no, loaded)
             except Exception as exc:
+                counters["failed"] += 1
                 logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
-                record_failure(config.data_dir, "US", "fetch", raw_no, exc)
+                record_failure(config.data_dir, "US", "fetch", raw_no, exc, event_logger)
         if chunk_skipped:
             logger.info("[US] %s summary: loaded=%d skipped=%d", chunk_label, chunk_loaded, chunk_skipped)
 
@@ -466,7 +577,13 @@ def _collect_us(
     return loaded
 
 
-def run_collect(args: argparse.Namespace, config: Config, loader: MultiDBLoader | None) -> int:
+def run_collect(
+    args: argparse.Namespace,
+    config: Config,
+    loader: MultiDBLoader | None,
+    event_logger: DBEventLogger,
+    counters: dict[str, int],
+) -> int:
     explicit_apps: list[str] = []
     if args.app_no:
         explicit_apps.extend(args.app_no)
@@ -479,11 +596,22 @@ def run_collect(args: argparse.Namespace, config: Config, loader: MultiDBLoader 
 
     total_loaded = 0
     for country in [c.upper() for c in args.country]:
-        check_disk_space(config.db_dir, min_free)
+        free_gb = check_disk_space(config.db_dir, min_free)
+        event_logger.log(
+            "DISK_CHECK",
+            country=country,
+            db_dir=config.db_dir,
+            free_gb=round(free_gb, 2),
+            min_free_gb=min_free,
+        )
         if country == "KR":
-            total_loaded += _collect_kr(args, config, loader, explicit_apps, date_from, date_to, min_free)
+            total_loaded += _collect_kr(
+                args, config, loader, event_logger, counters, explicit_apps, date_from, date_to, min_free
+            )
         elif country == "US":
-            total_loaded += _collect_us(args, config, loader, explicit_apps, date_from, date_to, min_free)
+            total_loaded += _collect_us(
+                args, config, loader, event_logger, counters, explicit_apps, date_from, date_to, min_free
+            )
         else:
             logger.warning(
                 "Country %s adapter is not implemented yet (currently supported: KR, US).",
@@ -493,28 +621,90 @@ def run_collect(args: argparse.Namespace, config: Config, loader: MultiDBLoader 
 
 
 def main(argv: list[str] | None = None) -> int:
+    t0 = time.monotonic()
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config()
+    config = load_config(
+        remote_root_override=args.remote_dir,
+        remote_db_override=args.remote_db_dir,
+        remote_data_override=args.remote_data_dir,
+        log_dir_override=args.log_dir,
+    )
+    log_file = setup_logging(config.log_dir)
+    event_logger = DBEventLogger(config.log_dir)
 
+    # Log resolved storage destinations (remote vs local fallback)
+    if not config.db_is_remote and "fallback" in config.db_storage_reason:
+        logger.warning(config.db_storage_reason)
+    else:
+        logger.info(config.db_storage_reason)
+    if not config.data_is_remote and "fallback" in config.data_storage_reason:
+        logger.warning(config.data_storage_reason)
+    else:
+        logger.info(config.data_storage_reason)
+
+    event_logger.log(
+        "RUN_START",
+        mode=args.mode,
+        countries=[c.upper() for c in args.country],
+        date_from=args.date_from,
+        date_to=args.date_to,
+        target_dbs=args.db,
+        partition=args.partition,
+        skip_existing=args.skip_existing,
+        image_mode=args.image,
+        db_dir=config.db_dir,
+        db_storage="remote" if config.db_is_remote else "local",
+        db_storage_reason=config.db_storage_reason,
+        data_dir=config.data_dir,
+        data_storage="remote" if config.data_is_remote else "local",
+        data_storage_reason=config.data_storage_reason,
+        log_file=log_file,
+    )
+
+    counters = {"discovered": 0, "loaded": 0, "skipped": 0, "failed": 0}
     loader: MultiDBLoader | None = None
-    if not args.dry_run:
-        loader = MultiDBLoader(config, targets=args.db, partition=args.partition)
+    run_status = "OK"
+    exit_code = 0
 
     try:
+        if not args.dry_run:
+            loader = MultiDBLoader(
+                config,
+                targets=args.db,
+                partition=args.partition,
+                event_logger=event_logger,
+            )
         if args.mode == "reparse":
             assert loader is not None
-            count = run_reparse(args, config, loader)
+            count = run_reparse(args, config, loader, event_logger, counters)
         else:
-            count = run_collect(args, config, loader)
+            count = run_collect(args, config, loader, event_logger, counters)
         logger.info("Done. Total loaded: %d", count)
-        return 0
     except KeyboardInterrupt:
+        run_status = "INTERRUPTED"
+        exit_code = 130
         logger.warning("Interrupted by user. Closing databases cleanly...")
-        return 130
+    except Exception as exc:
+        run_status = "ERROR"
+        exit_code = 1
+        logger.exception("Fatal error during run: %s", sanitize_text(str(exc)))
+        event_logger.log("RUN_FATAL", level=logging.ERROR, error=str(exc))
     finally:
+        db_stats = loader.stats if loader is not None else {}
         if loader is not None:
             loader.close()
+        event_logger.log(
+            "RUN_SUMMARY",
+            status=run_status,
+            discovered=counters["discovered"],
+            loaded=counters["loaded"],
+            skipped=counters["skipped"],
+            failed=counters["failed"],
+            db_stats=db_stats,
+            elapsed_sec=round(time.monotonic() - t0, 2),
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -325,12 +325,14 @@ def test_mongo_doc_structure_and_upsert_logic() -> None:
     loader = MongoDBLoader.__new__(MongoDBLoader)
     loader.db = _FakeDB()
     loader._indexed = set()
+    loader.event_logger = None
+    loader.database_name = "PatentDB"
 
     canonical["image"] = {"drawingPath": ["p1.png"], "thumbnailPath": "t1.png"}
-    loader.upsert("US", "2023", canonical, preserve_existing_images=False)
+    assert loader.upsert("US", "202311", canonical, preserve_existing_images=False) == "INSERT"
     canonical2 = json.loads(json.dumps(canonical))
     canonical2["image"] = {"drawingPath": None, "thumbnailPath": None}
-    loader.upsert("US", "2023", canonical2, preserve_existing_images=True)
+    assert loader.upsert("US", "202311", canonical2, preserve_existing_images=True) == "UPDATE"
 
     saved = loader.db["US"].store["US18045436"]
     assert saved["image"]["thumbnailPath"] == "t1.png"
@@ -368,6 +370,7 @@ def test_streaming_date_helpers_and_retry_reset(tmp_path: Path, monkeypatch) -> 
         mongodb_database="PatentDB",
         data_dir=tmp_path / "data",
         db_dir=tmp_path / "db",
+        log_dir=tmp_path / "logs",
         api_max_retries=3,
         kipris_rps=100.0,
     )
@@ -416,4 +419,95 @@ def test_streaming_date_helpers_and_retry_reset(tmp_path: Path, monkeypatch) -> 
     logged = json.loads((tmp_path / "data" / "failed.jsonl").read_text(encoding="utf-8").strip())
     assert logged["country"] == "KR"
     assert "MYSECRET" not in logged["error"]
+
+
+def test_remote_storage_fallback_and_db_event_logging(tmp_path: Path) -> None:
+    from config import Config, DBEventLogger, resolve_storage_dir, setup_logging
+    from db_loader import MultiDBLoader
+
+    # 1. Reachable remote path -> uses remote
+    remote_root = tmp_path / "nas_share"
+    remote_root.mkdir()
+    res_ok = resolve_storage_dir(remote_root / "db", tmp_path / "local_db", label="db")
+    assert res_ok.is_remote is True
+    assert res_ok.path == remote_root / "db"
+
+    # 2. Unmounted / unreachable Linux /mnt path -> falls back to local
+    res_fb = resolve_storage_dir(
+        Path("/mnt/patdb_unmounted_test_share/db"),
+        tmp_path / "local_db_fb",
+        label="db",
+    )
+    assert res_fb.is_remote is False
+    assert res_fb.path == tmp_path / "local_db_fb"
+    assert "fallback" in res_fb.reason
+
+    # 3. Full DB lifecycle logging (DB_OPEN, TABLE_READY, RAW_SAVED, INSERT -> UPDATE, DB_CLOSE)
+    log_dir = tmp_path / "logs"
+    log_file = setup_logging(log_dir)
+    event_logger = DBEventLogger(log_dir, run_id="test-run-1")
+
+    cfg = Config(
+        kipris_api_key="dummy",
+        uspto_api_key="dummy",
+        mongodb_uri="mongodb://admin:supersecret@localhost:27017",
+        mongodb_database="PatentDB",
+        data_dir=remote_root / "data",
+        db_dir=remote_root / "db",
+        log_dir=log_dir,
+        data_is_remote=True,
+        db_is_remote=True,
+    )
+    bundle = {
+        "country": "US",
+        "source": "USPTO_ODP",
+        "raw_app_no": "18045436",
+        "record_json": SAMPLE_US_RECORD,
+        "fulltext_xmls": {"grant": SAMPLE_US_GRANT_XML},
+    }
+    canonical, extra = parse_bundle(bundle)
+    save_raw_bundle(
+        cfg.data_dir,
+        "US",
+        "2023",
+        "US18045436",
+        bundle,
+        extra,
+        event_logger=event_logger,
+        is_remote=True,
+    )
+
+    loader = MultiDBLoader(cfg, targets=["sqlite", "duckdb"], partition="country_month", event_logger=event_logger)
+    loader.upsert("US", "202311", canonical)  # INSERT
+    loader.upsert("US", "202311", canonical)  # UPDATE
+    assert loader.stats["sqlite"] == {"inserted": 1, "updated": 1, "failed": 0}
+    assert loader.stats["duckdb"] == {"inserted": 1, "updated": 1, "failed": 0}
+    loader.close()
+
+    # Check credential masking in sanitize_text
+    assert "supersecret" not in sanitize_text(cfg.mongodb_uri)
+
+    # Verify structured JSONL events
+    events = [
+        json.loads(line)
+        for line in (log_dir / "db_load_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    event_types = [e["event"] for e in events]
+    assert "RAW_SAVED" in event_types
+    assert "DB_OPEN" in event_types
+    assert "TABLE_READY" in event_types
+    assert "UPSERT_OK" in event_types
+    assert "DB_CLOSE" in event_types
+
+    sqlite_open = next(e for e in events if e["event"] == "DB_OPEN" and e["db"] == "sqlite")
+    assert sqlite_open["storage"] == "remote"
+    assert sqlite_open["journal_mode"] == "DELETE"
+
+    upsert_actions = [(e["db"], e["action"]) for e in events if e["event"] == "UPSERT_OK"]
+    assert ("sqlite", "INSERT") in upsert_actions
+    assert ("sqlite", "UPDATE") in upsert_actions
+    assert ("duckdb", "INSERT") in upsert_actions
+    assert ("duckdb", "UPDATE") in upsert_actions
+    assert log_file.exists()
 
