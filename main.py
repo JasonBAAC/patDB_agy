@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import logging
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from api_uspto import UsptoClient
 from config import Config, check_disk_space, load_config, sanitize_text
 from db_loader import MultiDBLoader, iter_raw_bundles, save_raw_bundle
 from image_handler import fetch_images, resolve_image_mode
-from parser import extract_partition_year, parse_bundle
+from parser import extract_partition_month, extract_partition_year, parse_bundle
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,9 +117,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--partition",
-        choices=["country_year", "country", "single"],
-        default="country_year",
-        help="SQLite3/DuckDB file partitioning strategy (default: country_year).",
+        choices=["country_month", "country_year", "country", "single"],
+        default="country_month",
+        help="SQLite3/DuckDB file partitioning strategy (default: country_month, e.g. patent_KR_202612.duckdb).",
     )
     p.add_argument(
         "--image",
@@ -195,6 +196,7 @@ def _process_and_load(
     country = bundle["country"].upper()
     app_no = canonical["app"]["applicationNumber"]
     year = extract_partition_year(canonical)
+    period = extract_partition_month(canonical)
 
     if download_images:
         canonical["image"] = fetch_images(
@@ -206,7 +208,7 @@ def _process_and_load(
 
     loader.upsert(
         country,
-        year,
+        period,
         canonical,
         preserve_existing_images=(not download_images),
     )
@@ -321,9 +323,10 @@ def _collect_kr(
                 continue
             seen_apps.add(raw_no)
             open_dt = item.get("openDate") or day.strftime("%Y%m%d")
-            year = open_dt[:4] if len(open_dt) >= 4 else "unknown"
+            digits = re.sub(r"[^0-9]", "", open_dt)
+            period = digits[:6] if len(digits) >= 6 else day.strftime("%Y%m")
             norm_no = f"KR{raw_no}"
-            if args.skip_existing and loader and loader.exists_in_all("KR", year, norm_no):
+            if args.skip_existing and loader and loader.exists_in_all("KR", period, norm_no):
                 day_skipped += 1
                 continue
             check_disk_space(config.db_dir, min_free)
@@ -432,9 +435,10 @@ def _collect_us(
                 continue
             seen_apps.add(raw_no)
             pub_date = (rec.get("applicationMetaData") or {}).get("earliestPublicationDate") or ""
-            year = pub_date[:4] if len(pub_date) >= 4 else str(c_start.year)
+            digits = re.sub(r"[^0-9]", "", pub_date)
+            period = digits[:6] if len(digits) >= 6 else c_start.strftime("%Y%m")
             norm_no = f"US{raw_no}"
-            if args.skip_existing and loader and loader.exists_in_all("US", year, norm_no):
+            if args.skip_existing and loader and loader.exists_in_all("US", period, norm_no):
                 chunk_skipped += 1
                 continue
             check_disk_space(config.db_dir, min_free)

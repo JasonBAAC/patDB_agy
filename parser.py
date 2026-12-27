@@ -777,3 +777,16 @@ def extract_partition_year(canonical: dict[str, Any]) -> str:
         if d and len(d) >= 4 and d[:4].isdigit():
             return d[:4]
     return "unknown"
+
+
+def extract_partition_month(canonical: dict[str, Any]) -> str:
+    """Derive 6-digit partition YYYYMM from publicationDate -> applicationDate -> grantDate."""
+    app = canonical["app"]
+    for field in ("publicationDate", "applicationDate", "grantDate"):
+        d = app.get(field)
+        if not d:
+            continue
+        digits = re.sub(r"[^0-9]", "", str(d))
+        if len(digits) >= 6:
+            return digits[:6]
+    return "unknown"

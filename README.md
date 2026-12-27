@@ -25,7 +25,7 @@ cp .env.example .env
 ## 사용 예시 (CLI Arguments)
 
 ```bash
-# 1) 특정 기간 KR/US 특허를 SQLite3 + DuckDB + MongoDB에 적재 (기본: COUNTRY_YEAR 분할, 이미지 제외)
+# 1) 특정 기간 KR/US 특허를 SQLite3 + DuckDB + MongoDB에 적재 (기본: COUNTRY_MONTH 월단위 분할 `patent_KR_202612.duckdb`, 이미지 제외)
 python main.py --country KR US --from 2024-01-02 --to 2024-01-05 --db all
 
 # 2) SQLite3와 DuckDB만 선택 적재 + 국가별 최대 10건 테스트

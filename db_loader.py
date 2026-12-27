@@ -112,16 +112,21 @@ def iter_raw_bundles(
 # ---------------------------------------------------------------------------
 
 def _resolve_db_path(
-    db_dir: Path, engine: str, ext: str, partition: str, country: str, year: str
+    db_dir: Path, engine: str, ext: str, partition: str, country: str, period: str
 ) -> Path:
     c = _validate_country(country)
     p = partition.lower()
+    clean_period = re.sub(r"[^0-9]", "", period or "")
     if p == "single":
         path = db_dir / f"patent.{ext}"
     elif p == "country":
         path = db_dir / engine / f"patent_{c}.{ext}"
+    elif p == "country_month":
+        ym = clean_period[:6] if len(clean_period) >= 6 else (period or "unknown")
+        path = db_dir / engine / f"patent_{c}_{ym}.{ext}"
     elif p == "country_year":
-        path = db_dir / engine / f"patent_{c}_{year}.{ext}"
+        yr = clean_period[:4] if len(clean_period) >= 4 else (period or "unknown")
+        path = db_dir / engine / f"patent_{c}_{yr}.{ext}"
     else:
         raise ValueError(f"Unsupported partition mode: {partition}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,15 +140,15 @@ def _resolve_db_path(
 class SQLiteLoader:
     """Loads Canonical Patent JSON into SQLite3 (30 columns, country-code table)."""
 
-    def __init__(self, db_dir: Path, partition: str = "country_year") -> None:
+    def __init__(self, db_dir: Path, partition: str = "country_month") -> None:
         self.db_dir = db_dir
         self.partition = partition
         self._conns: dict[Path, sqlite3.Connection] = {}
         self._ensured_tables: set[tuple[Path, str]] = set()
 
-    def _get_conn(self, country: str, year: str) -> tuple[sqlite3.Connection, str]:
+    def _get_conn(self, country: str, period: str) -> tuple[sqlite3.Connection, str]:
         c = _validate_country(country)
-        path = _resolve_db_path(self.db_dir, "sqlite", "sqlite3", self.partition, c, year)
+        path = _resolve_db_path(self.db_dir, "sqlite", "sqlite3", self.partition, c, period)
         if path not in self._conns:
             conn = sqlite3.connect(path)
             conn.execute("PRAGMA journal_mode=WAL;")
@@ -272,15 +277,15 @@ DUCKDB_COLUMNS = [
 class DuckDBLoader:
     """Loads Canonical Patent JSON into DuckDB (24 columns, specification as JSON)."""
 
-    def __init__(self, db_dir: Path, partition: str = "country_year") -> None:
+    def __init__(self, db_dir: Path, partition: str = "country_month") -> None:
         self.db_dir = db_dir
         self.partition = partition
         self._conns: dict[Path, duckdb.DuckDBPyConnection] = {}
         self._ensured_tables: set[tuple[Path, str]] = set()
 
-    def _get_conn(self, country: str, year: str) -> tuple[duckdb.DuckDBPyConnection, str]:
+    def _get_conn(self, country: str, period: str) -> tuple[duckdb.DuckDBPyConnection, str]:
         c = _validate_country(country)
-        path = _resolve_db_path(self.db_dir, "duckdb", "duckdb", self.partition, c, year)
+        path = _resolve_db_path(self.db_dir, "duckdb", "duckdb", self.partition, c, period)
         if path not in self._conns:
             self._conns[path] = duckdb.connect(str(path))
         conn = self._conns[path]
@@ -447,7 +452,7 @@ class MultiDBLoader:
         self,
         config: Config,
         targets: list[str],
-        partition: str = "country_year",
+        partition: str = "country_month",
     ) -> None:
         normalized = {t.strip().lower() for t in targets}
         if "all" in normalized:

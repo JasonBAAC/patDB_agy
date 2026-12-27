@@ -19,6 +19,7 @@ from db_loader import (
 )
 from parser import (
     SQLITE_COLUMNS,
+    extract_partition_month,
     extract_partition_year,
     parse_bundle,
     to_mongo_doc,
@@ -220,6 +221,7 @@ def test_parse_us_bundle_rules() -> None:
     assert "briefSummarySummary-0002" in canonical["specification"]["briefSummarySummary"]
     assert "detailedDescription-0003" in canonical["specification"]["detailedDescription"]
     assert extract_partition_year(canonical) == "2023"
+    assert extract_partition_month(canonical) == "202311"
     assert extra["familyCoverage"] == "US_CONTINUITY"
 
 
@@ -233,6 +235,7 @@ def test_sqlite_duckdb_and_raw_roundtrip(tmp_path: Path) -> None:
     }
     canonical, extra = parse_bundle(bundle)
     year = extract_partition_year(canonical)
+    period = extract_partition_month(canonical)
 
     # Save and reload raw archive
     save_raw_bundle(tmp_path / "data", "US", year, canonical["app"]["applicationNumber"], bundle, extra)
@@ -241,17 +244,17 @@ def test_sqlite_duckdb_and_raw_roundtrip(tmp_path: Path) -> None:
     assert reloaded[0]["raw_app_no"] == "18045436"
     assert "grant" in reloaded[0]["fulltext_xmls"]
 
-    # SQLite3 loader + image preservation on re-upsert
-    sq = SQLiteLoader(tmp_path / "db", partition="country_year")
+    # SQLite3 loader (default country_month -> patent_US_202311.sqlite3) + image preservation
+    sq = SQLiteLoader(tmp_path / "db")
     canonical["image"] = {"drawingPath": ["data/images/US/2023/US18045436/drawing_0001.png"], "thumbnailPath": "data/images/US/2023/US18045436/thumbnail.png"}
-    sq.upsert("US", year, canonical, preserve_existing_images=False)
+    sq.upsert("US", period, canonical, preserve_existing_images=False)
     canonical_no_img = json.loads(json.dumps(canonical))
     canonical_no_img["image"] = {"drawingPath": None, "thumbnailPath": None}
-    sq.upsert("US", year, canonical_no_img, preserve_existing_images=True)
-    assert sq.exists("US", year, "US18045436")
+    sq.upsert("US", period, canonical_no_img, preserve_existing_images=True)
+    assert sq.exists("US", period, "US18045436")
     sq.close()
 
-    sqlite_file = tmp_path / "db" / "sqlite" / "patent_US_2023.sqlite3"
+    sqlite_file = tmp_path / "db" / "sqlite" / "patent_US_202311.sqlite3"
     with sqlite3.connect(sqlite_file) as conn:
         cols = [r[1] for r in conn.execute('PRAGMA table_info("US")').fetchall()]
         assert cols == SQLITE_COLUMNS
@@ -260,14 +263,14 @@ def test_sqlite_duckdb_and_raw_roundtrip(tmp_path: Path) -> None:
         assert row[1] == "data/images/US/2023/US18045436/thumbnail.png"
         assert "detailedDescription-0003" in json.loads(row[2])
 
-    # DuckDB loader + specification JSON query + image preservation
-    dk = DuckDBLoader(tmp_path / "db", partition="country_year")
-    dk.upsert("US", year, canonical, preserve_existing_images=False)
-    dk.upsert("US", year, canonical_no_img, preserve_existing_images=True)
-    assert dk.exists("US", year, "US18045436")
+    # DuckDB loader (default country_month -> patent_US_202311.duckdb) + specification JSON query
+    dk = DuckDBLoader(tmp_path / "db")
+    dk.upsert("US", period, canonical, preserve_existing_images=False)
+    dk.upsert("US", period, canonical_no_img, preserve_existing_images=True)
+    assert dk.exists("US", period, "US18045436")
     dk.close()
 
-    duck_file = tmp_path / "db" / "duckdb" / "patent_US_2023.duckdb"
+    duck_file = tmp_path / "db" / "duckdb" / "patent_US_202311.duckdb"
     dconn = duckdb.connect(str(duck_file))
     drow = dconn.execute(
         'SELECT applicationNumber, thumbnailPath, json_extract_string(specification, \'$.abstract\') FROM "US"'
@@ -276,6 +279,12 @@ def test_sqlite_duckdb_and_raw_roundtrip(tmp_path: Path) -> None:
     assert drow[0] == "US18045436"
     assert drow[1] == "data/images/US/2023/US18045436/thumbnail.png"
     assert drow[2] == "A battery cooling system is disclosed."
+
+    # Also verify optional country_year partition still works when explicitly chosen
+    dk_yr = DuckDBLoader(tmp_path / "db", partition="country_year")
+    dk_yr.upsert("US", period, canonical)
+    dk_yr.close()
+    assert (tmp_path / "db" / "duckdb" / "patent_US_2023.duckdb").exists()
 
 
 def test_mongo_doc_structure_and_upsert_logic() -> None:
