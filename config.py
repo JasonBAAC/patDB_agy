@@ -47,6 +47,8 @@ class Config:
     uspto_rps: float = 5.0
     thumbnail_max_px: int = 1024
     min_free_gb: float = 3.0
+    ssl_ca_bundle: str | None = None
+    ssl_seclevel: int | None = None
 
 
 _SECRET_PARAM_RE = re.compile(
@@ -190,6 +192,15 @@ def load_config(
         uspto_rps=float(os.getenv("USPTO_RPS", "5")),
         thumbnail_max_px=int(os.getenv("THUMBNAIL_MAX_PX", "1024")),
         min_free_gb=float(os.getenv("MIN_FREE_GB", "3.0")),
+        ssl_ca_bundle=(
+            os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("SSL_CERT_FILE") or ""
+        ).strip()
+        or None,
+        ssl_seclevel=(
+            int(os.getenv("SSL_SECLEVEL"))
+            if (os.getenv("SSL_SECLEVEL") or "").strip().isdigit()
+            else None
+        ),
     )
 
 

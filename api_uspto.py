@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import random
 import re
+import ssl
 import time
 from datetime import date, timedelta
 from typing import Any, Iterator
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from config import Config, sanitize_text
 
@@ -17,6 +19,31 @@ logger = logging.getLogger(__name__)
 
 SEARCH_URL = "https://api.uspto.gov/api/v1/patent/applications/search"
 APP_URL_TMPL = "https://api.uspto.gov/api/v1/patent/applications/{app_no}"
+
+
+class _CorporateTLSAdapter(HTTPAdapter):
+    """HTTPAdapter keeping full CERT_REQUIRED verification with optional custom CA/SECLEVEL."""
+
+    def __init__(self, ca_bundle: str | None, seclevel: int | None, **kwargs: Any) -> None:
+        self._ca_bundle = ca_bundle
+        self._seclevel = seclevel
+        super().__init__(**kwargs)
+
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        ctx = ssl.create_default_context(cafile=self._ca_bundle)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        if self._seclevel is not None:
+            ctx.set_ciphers(f"DEFAULT:@SECLEVEL={self._seclevel}")
+        return ctx
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["ssl_context"] = self._build_ssl_context()
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["ssl_context"] = self._build_ssl_context()
+        return super().proxy_manager_for(*args, **kwargs)
 
 
 class UsptoClient:
@@ -28,6 +55,8 @@ class UsptoClient:
         self.api_key = config.uspto_api_key
         self.timeout = (10, config.api_timeout)
         self.max_retries = config.api_max_retries
+        self.ssl_ca_bundle = config.ssl_ca_bundle
+        self.ssl_seclevel = config.ssl_seclevel
         rps = rps_override if rps_override is not None else config.uspto_rps
         self.min_interval = 1.0 / max(rps, 0.2)
         self._last_call = 0.0
@@ -35,6 +64,13 @@ class UsptoClient:
 
     def _new_session(self) -> requests.Session:
         sess = requests.Session()
+        if self.ssl_ca_bundle or self.ssl_seclevel is not None:
+            sess.mount(
+                "https://",
+                _CorporateTLSAdapter(self.ssl_ca_bundle, self.ssl_seclevel),
+            )
+            if self.ssl_ca_bundle:
+                sess.verify = self.ssl_ca_bundle
         sess.headers.update(
             {
                 "X-API-KEY": self.api_key,
