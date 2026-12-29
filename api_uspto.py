@@ -20,6 +20,25 @@ logger = logging.getLogger(__name__)
 SEARCH_URL = "https://api.uspto.gov/api/v1/patent/applications/search"
 APP_URL_TMPL = "https://api.uspto.gov/api/v1/patent/applications/{app_no}"
 
+# Only request the 8 groups parser.py actually uses (cuts payload ~70% vs full response)
+SEARCH_FIELDS = [
+    "applicationNumberText",
+    "applicationMetaData",
+    "grantDocumentMetaData",
+    "pgpubDocumentMetaData",
+    "patentTermAdjustmentData",
+    "assignmentBag",
+    "parentContinuityBag",
+    "childContinuityBag",
+]
+
+# Slimmer fallback when a single patent has a massive assignmentBag causing HTTP 413 at limit=1
+SEARCH_FIELDS_SLIM = [f for f in SEARCH_FIELDS if f != "assignmentBag"]
+
+
+class PayloadTooLargeError(RuntimeError):
+    """Raised immediately on HTTP 413 so caller can shrink page size instead of retrying blindly."""
+
 
 class _CorporateTLSAdapter(HTTPAdapter):
     """HTTPAdapter keeping full CERT_REQUIRED verification with optional custom CA/SECLEVEL."""
@@ -103,9 +122,13 @@ class UsptoClient:
                     raise PermissionError(
                         f"USPTO ODP authentication failed ({resp.status_code}): {resp.text[:200]}"
                     )
+                if resp.status_code == 413:
+                    raise PayloadTooLargeError(
+                        f"413 Request Entity Too Large for url: {sanitize_text(url)}"
+                    )
                 resp.raise_for_status()
                 return resp
-            except PermissionError:
+            except (PermissionError, PayloadTooLargeError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -138,18 +161,27 @@ class UsptoClient:
             yield cur, end
             cur = end + timedelta(days=1)
 
-    def search_by_pub_date(
+    def iter_search_pages_by_pub_date(
         self,
         date_from: date,
         date_to: date,
         limit: int | None = None,
-        page_size: int = 100,
-    ) -> list[dict[str, Any]]:
-        """Discover US Utility Patents by earliestPublicationDate (PRD FIX-001)."""
-        records: list[dict[str, Any]] = []
+        page_size: int = 50,
+    ) -> Iterator[tuple[list[dict[str, Any]], int, int]]:
+        """Stream US Utility Patent search pages with fields projection and adaptive 413 splitting.
+
+        Yields (page_records, offset_start, total_count) per page so callers can load immediately.
+        """
         offset = 0
+        yielded = 0
+        cur_page_size = max(1, page_size)
+        use_slim_fields = False
+
         while True:
-            req_limit = min(page_size, limit - len(records)) if limit else page_size
+            remaining = (limit - yielded) if limit is not None else None
+            if remaining is not None and remaining <= 0:
+                break
+            req_limit = min(cur_page_size, remaining) if remaining is not None else cur_page_size
             payload = {
                 "q": "",
                 "filters": [
@@ -165,18 +197,66 @@ class UsptoClient:
                         "valueTo": date_to.isoformat(),
                     }
                 ],
+                "fields": SEARCH_FIELDS_SLIM if use_slim_fields else SEARCH_FIELDS,
                 "pagination": {"offset": offset, "limit": req_limit},
             }
-            resp = self._request("POST", SEARCH_URL, json=payload)
+            try:
+                resp = self._request("POST", SEARCH_URL, json=payload)
+            except PayloadTooLargeError:
+                if cur_page_size > 1:
+                    next_size = max(1, cur_page_size // 2)
+                    logger.warning(
+                        "USPTO 413 at %s..%s offset=%d limit=%d; shrinking page_size to %d",
+                        date_from,
+                        date_to,
+                        offset,
+                        req_limit,
+                        next_size,
+                    )
+                    cur_page_size = next_size
+                    continue
+                if not use_slim_fields:
+                    logger.warning(
+                        "USPTO 413 even at limit=1 (offset=%d); retrying without assignmentBag",
+                        offset,
+                    )
+                    use_slim_fields = True
+                    continue
+                raise
+
             data = resp.json()
             bag = data.get("patentFileWrapperDataBag") or []
+            total = int(data.get("count") or 0)
             if not bag:
                 break
-            records.extend(bag)
-            total = int(data.get("count") or 0)
+
+            page_offset = offset
+            yield bag, page_offset, total
+            yielded += len(bag)
             offset += len(bag)
-            if (limit and len(records) >= limit) or offset >= total:
+
+            # Recover page_size / full fields gently after a 413-shrunk page succeeds
+            if use_slim_fields:
+                use_slim_fields = False
+            elif cur_page_size < page_size:
+                cur_page_size = min(page_size, cur_page_size * 2)
+
+            if (limit is not None and yielded >= limit) or offset >= total:
                 break
+
+    def search_by_pub_date(
+        self,
+        date_from: date,
+        date_to: date,
+        limit: int | None = None,
+        page_size: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Discover US Utility Patents by earliestPublicationDate (PRD FIX-001)."""
+        records: list[dict[str, Any]] = []
+        for bag, _, _ in self.iter_search_pages_by_pub_date(
+            date_from, date_to, limit=limit, page_size=page_size
+        ):
+            records.extend(bag)
         return records[:limit] if limit else records
 
     def get_application(self, app_no: str) -> dict[str, Any]:

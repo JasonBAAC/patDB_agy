@@ -511,3 +511,79 @@ def test_remote_storage_fallback_and_db_event_logging(tmp_path: Path) -> None:
     assert ("duckdb", "UPDATE") in upsert_actions
     assert log_file.exists()
 
+
+def test_uspto_413_adaptive_split_and_slim_fallback(tmp_path: Path) -> None:
+    from datetime import date
+    from api_uspto import SEARCH_FIELDS, SEARCH_FIELDS_SLIM, UsptoClient
+    from config import Config
+
+    cfg = Config(
+        kipris_api_key="dummy",
+        uspto_api_key="dummy",
+        mongodb_uri="mongodb://localhost:27017",
+        mongodb_database="PatentDB",
+        data_dir=tmp_path / "data",
+        db_dir=tmp_path / "db",
+        log_dir=tmp_path / "logs",
+        uspto_rps=100.0,
+    )
+    client = UsptoClient(cfg)
+
+    seen_calls: list[tuple[int, int, list[str]]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any] | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = "413"
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    all_records = [
+        {"applicationNumberText": "18000001"},
+        {"applicationNumberText": "18000002"},
+        {"applicationNumberText": "18000003"},
+    ]
+
+    class _FakeSession:
+        def request(self, method: str, url: str, **kwargs: Any):
+            body = kwargs["json"]
+            off = body["pagination"]["offset"]
+            lim = body["pagination"]["limit"]
+            fields = body["fields"]
+            seen_calls.append((off, lim, fields))
+            # Simulate 413 when limit > 1 at offset 0, AND 413 even at limit=1 unless slim fields
+            if off == 0 and (lim > 1 or "assignmentBag" in fields):
+                return _FakeResp(413)
+            return _FakeResp(
+                200,
+                {
+                    "count": len(all_records),
+                    "patentFileWrapperDataBag": all_records[off : off + lim],
+                },
+            )
+
+        def close(self) -> None:
+            return None
+
+    client.session = _FakeSession()  # type: ignore[assignment]
+    pages = list(
+        client.iter_search_pages_by_pub_date(
+            date(2024, 2, 1), date(2024, 2, 7), page_size=4
+        )
+    )
+    collected = [r["applicationNumberText"] for bag, _, _ in pages for r in bag]
+    assert collected == ["18000001", "18000002", "18000003"]
+    # Verify sequence: (0, 4, full) -> 413 -> (0, 2, full) -> 413 -> (0, 1, full) -> 413 -> (0, 1, slim) -> OK!
+    assert seen_calls[0] == (0, 4, SEARCH_FIELDS)
+    assert seen_calls[1] == (0, 2, SEARCH_FIELDS)
+    assert seen_calls[2] == (0, 1, SEARCH_FIELDS)
+    assert seen_calls[3] == (0, 1, SEARCH_FIELDS_SLIM)
+    # Next page recovers full SEARCH_FIELDS
+    assert seen_calls[4][2] == SEARCH_FIELDS
+

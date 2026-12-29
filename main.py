@@ -199,6 +199,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Date chunk size in days for US streaming discovery (default: 7).",
     )
     p.add_argument(
+        "--us-page-size",
+        type=int,
+        default=50,
+        help="USPTO search page size before adaptive 413 shrinking (default: 50).",
+    )
+    p.add_argument(
         "--include-weekends",
         action="store_true",
         help="Include Saturdays/Sundays in KR openDate discovery (skipped by default).",
@@ -492,83 +498,93 @@ def _collect_us(
                 record_failure(config.data_dir, "US", "fetch", raw_no, exc, event_logger)
         return loaded
 
-    # Chunked streaming collection (default 7-day chunks)
+    # Page-by-page streaming collection within each date chunk (avoids buffering 8,000+ records in RAM)
     logger.info(
-        "[US] Streaming Utility Patents %s..%s (chunk_days=%d)",
+        "[US] Streaming Utility Patents %s..%s (chunk_days=%d, page_size=%d)",
         date_from,
         date_to,
         args.chunk_days,
+        args.us_page_size,
     )
     dry_total = 0
     for c_start, c_end in client.iter_date_chunks(date_from, date_to, chunk_days=args.chunk_days):
         if args.limit and loaded >= args.limit:
             break
         check_disk_space(config.db_dir, min_free)
-        remaining = (args.limit - loaded) if args.limit else None
         chunk_label = f"{c_start.isoformat()}..{c_end.isoformat()}"
+        chunk_loaded = 0
+        chunk_skipped = 0
         try:
-            records = client.search_by_pub_date(c_start, c_end, limit=remaining)
+            page_iter = client.iter_search_pages_by_pub_date(
+                c_start,
+                c_end,
+                limit=(1 if args.dry_run else None),
+                page_size=args.us_page_size,
+            )
+            for records, page_offset, chunk_total in page_iter:
+                if args.dry_run:
+                    dry_total += chunk_total
+                    counters["discovered"] += chunk_total
+                    logger.info("[US] %s: discovered %d (total=%d)", chunk_label, chunk_total, dry_total)
+                    break
+
+                counters["discovered"] += len(records)
+                logger.info(
+                    "[US] %s: page offset=%d got %d/%d patent(s)",
+                    chunk_label,
+                    page_offset,
+                    len(records),
+                    chunk_total,
+                )
+                for rec in records:
+                    if args.limit and loaded >= args.limit:
+                        break
+                    raw_no = client.clean_app_no(str(rec.get("applicationNumberText") or ""))
+                    if not raw_no or raw_no in seen_apps:
+                        continue
+                    seen_apps.add(raw_no)
+                    pub_date = (rec.get("applicationMetaData") or {}).get("earliestPublicationDate") or ""
+                    digits = re.sub(r"[^0-9]", "", pub_date)
+                    period = digits[:6] if len(digits) >= 6 else c_start.strftime("%Y%m")
+                    norm_no = f"US{raw_no}"
+                    if args.skip_existing and loader and loader.exists_in_all("US", period, norm_no):
+                        chunk_skipped += 1
+                        counters["skipped"] += 1
+                        event_logger.log(
+                            "SKIP_EXISTING",
+                            country="US",
+                            period=period,
+                            applicationNumber=norm_no,
+                        )
+                        continue
+                    check_disk_space(config.db_dir, min_free)
+                    try:
+                        bundle = client.fetch_bundle(rec)
+                        app_no = _process_and_load(
+                            config,
+                            loader,  # type: ignore[arg-type]
+                            bundle,
+                            save_raw=not args.no_raw,
+                            download_images=download_imgs,
+                            event_logger=event_logger,
+                            image_headers={"X-API-KEY": config.uspto_api_key},
+                        )
+                        loaded += 1
+                        chunk_loaded += 1
+                        counters["loaded"] += 1
+                        logger.info("[US] %s loaded %s (total=%d)", chunk_label, app_no, loaded)
+                    except Exception as exc:
+                        counters["failed"] += 1
+                        logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
+                        record_failure(config.data_dir, "US", "fetch", raw_no, exc, event_logger)
+                if args.limit and loaded >= args.limit:
+                    break
         except Exception as exc:
             counters["failed"] += 1
             logger.error("[US] discovery failed for %s: %s", chunk_label, sanitize_text(str(exc)))
             record_failure(config.data_dir, "US", "discovery", chunk_label, exc, event_logger)
             continue
 
-        if not records:
-            continue
-        counters["discovered"] += len(records)
-
-        if args.dry_run:
-            dry_total += len(records)
-            logger.info("[US] %s: discovered %d (total=%d)", chunk_label, len(records), dry_total)
-            if args.limit and dry_total >= args.limit:
-                break
-            continue
-
-        logger.info("[US] %s: discovered %d patent(s)", chunk_label, len(records))
-        chunk_loaded = 0
-        chunk_skipped = 0
-        for rec in records:
-            if args.limit and loaded >= args.limit:
-                break
-            raw_no = client.clean_app_no(str(rec.get("applicationNumberText") or ""))
-            if not raw_no or raw_no in seen_apps:
-                continue
-            seen_apps.add(raw_no)
-            pub_date = (rec.get("applicationMetaData") or {}).get("earliestPublicationDate") or ""
-            digits = re.sub(r"[^0-9]", "", pub_date)
-            period = digits[:6] if len(digits) >= 6 else c_start.strftime("%Y%m")
-            norm_no = f"US{raw_no}"
-            if args.skip_existing and loader and loader.exists_in_all("US", period, norm_no):
-                chunk_skipped += 1
-                counters["skipped"] += 1
-                event_logger.log(
-                    "SKIP_EXISTING",
-                    country="US",
-                    period=period,
-                    applicationNumber=norm_no,
-                )
-                continue
-            check_disk_space(config.db_dir, min_free)
-            try:
-                bundle = client.fetch_bundle(rec)
-                app_no = _process_and_load(
-                    config,
-                    loader,  # type: ignore[arg-type]
-                    bundle,
-                    save_raw=not args.no_raw,
-                    download_images=download_imgs,
-                    event_logger=event_logger,
-                    image_headers={"X-API-KEY": config.uspto_api_key},
-                )
-                loaded += 1
-                chunk_loaded += 1
-                counters["loaded"] += 1
-                logger.info("[US] %s loaded %s (total=%d)", chunk_label, app_no, loaded)
-            except Exception as exc:
-                counters["failed"] += 1
-                logger.error("[US] failed %s: %s", raw_no, sanitize_text(str(exc)))
-                record_failure(config.data_dir, "US", "fetch", raw_no, exc, event_logger)
         if chunk_skipped:
             logger.info("[US] %s summary: loaded=%d skipped=%d", chunk_label, chunk_loaded, chunk_skipped)
 
